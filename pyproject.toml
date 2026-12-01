@@ -20,7 +20,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0"]
+# matplotlib is only needed to draw figures (sepsis_icu.figures) and to run their tests.
+dev = ["pytest>=7.0", "matplotlib>=3.7"]
 
 [project.scripts]
 # Prints the data summary and onset checks: sepsis-icu-data --config configs/default.yaml
