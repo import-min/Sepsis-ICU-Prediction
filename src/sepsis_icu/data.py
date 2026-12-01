@@ -7,7 +7,10 @@ What this module does:
     (file p000001.psv at hospital A -> "A_p000001"), so A and B can never collide.
   * Validates the data: same columns in every file, no duplicate
     (patient, hour) rows, labels are 0 or 1, no missing hours.
-  * Proves hospital A and hospital B share no patients (study_design.md, section 4).
+  * Proves hospital A and hospital B share no identical patient records
+    (study_design.md, section 4). This compares the actual data of each patient,
+    not the IDs, so it still catches the same folder used for both hospitals
+    or A's files copied into B under new names.
   * Prints a summary, including the onset-time checks the study design asks for
     (how many patients have a left-censored onset or a label that turns back off).
 
@@ -29,7 +32,7 @@ import pandas as pd
 import yaml
 
 from sepsis_icu.onset import LABEL_SHIFT_HOURS, reconstruct_onset
-from sepsis_icu.splits import assert_disjoint
+from sepsis_icu.splits import PatientLeakageError
 
 ID_COLUMN = "patient_id"
 HOSPITAL_COLUMN = "hospital"
@@ -120,11 +123,43 @@ def load_hospital(
     return validate(pd.concat(frames, ignore_index=True), id_col, time_col, label_col)
 
 
+def _fingerprints(df: pd.DataFrame, columns: List[str], id_col: str) -> pd.Series:
+    """One number per patient computed from the patient's data (not the ID)."""
+    row_hash = pd.util.hash_pandas_object(df[columns], index=False)
+    return row_hash.groupby(df[id_col].to_numpy()).sum()
+
+
+def assert_no_shared_patients(
+    dev: pd.DataFrame, ext: pd.DataFrame, id_col: str = ID_COLUMN
+) -> None:
+    """Raise PatientLeakageError if any patient in `dev` has the same data as a
+    patient in `ext`.
+
+    IDs are hospital-prefixed, so comparing IDs would prove nothing. This
+    compares each patient's actual values instead.
+    """
+    columns = [
+        c for c in dev.columns
+        if c in ext.columns and c not in (id_col, HOSPITAL_COLUMN)
+    ]
+    if not columns:
+        raise ValueError("hospital A and B have no columns in common")
+    fa = _fingerprints(dev, columns, id_col)
+    fb = _fingerprints(ext, columns, id_col)
+    shared = fa[fa.isin(set(fb.to_numpy().tolist()))]
+    if len(shared):
+        examples = shared.index.tolist()[:3]
+        raise PatientLeakageError(
+            f"{len(shared)} patient(s) in hospital A have identical data to a patient in "
+            f"hospital B, for example {examples}. Check that the two folders are different."
+        )
+
+
 def load_from_config(path: str, limit: Optional[int] = None):
     """Load hospital A and B as set in the config.
 
-    Returns (development_df, external_df, config_dict). Raises if the two
-    hospitals share any patient ID.
+    Returns (development_df, external_df, config_dict). Raises if any patient
+    in A has identical data to a patient in B.
     """
     cfg = yaml.safe_load(Path(path).read_text())
     d = cfg["data"]
@@ -135,10 +170,7 @@ def load_from_config(path: str, limit: Optional[int] = None):
     )
     dev = load_hospital(d["development_dir"], HOSPITAL_A, limit=limit, **cols)
     ext = load_hospital(d["external_test_dir"], HOSPITAL_B, limit=limit, **cols)
-    assert_disjoint(
-        development=dev[cols["id_col"]].unique(),
-        hospital_b=ext[cols["id_col"]].unique(),
-    )
+    assert_no_shared_patients(dev, ext, cols["id_col"])
     return dev, ext, cfg
 
 
@@ -190,7 +222,7 @@ def main(argv=None) -> None:
         print(f"\n{name}")
         for key, val in summarize(df, shift).items():
             print(f"  {key:<24} {val}")
-    print("\nHospital A and B share no patients: OK")
+    print("\nNo identical patient records shared between hospital A and B: OK")
 
 
 if __name__ == "__main__":
