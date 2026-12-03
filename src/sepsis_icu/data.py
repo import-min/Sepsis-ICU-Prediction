@@ -92,7 +92,12 @@ def validate(
         raise ValueError("duplicate (patient, hour) rows")
     if not df[label_col].isin([0, 1]).all():
         raise ValueError(f"{label_col} must be 0 or 1 in every row")
-    return df.sort_values([id_col, time_col], kind="stable").reset_index(drop=True)
+    sorted_df = df.sort_values([id_col, time_col], kind="stable").reset_index(drop=True)
+    gaps = sorted_df.groupby(id_col, sort=False)[time_col].diff().dropna()
+    if not (gaps == 1).all():
+        raise ValueError(f"{time_col} has missing hours")
+    return sorted_df
+
 
 
 def load_hospital(
