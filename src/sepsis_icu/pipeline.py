@@ -232,14 +232,12 @@ def _write(table: pd.DataFrame, path: Path, files: List[str]) -> None:
 def _prepare(df: pd.DataFrame, vcols: List[str], s: Settings):
     """Target, features and baseline scores for one hospital, row-aligned with df."""
     y = build_target(df, s.horizon_hours, s.label_shift_hours).to_numpy()
-    feats = build_features(df, vcols, windows=s.windows, missingness_indicators=True)
+    feats = build_features(df, vcols, windows=s.windows, missingness_indicators=True, dtype="float32")
     base = baseline_scores(df)
     for other in (feats, base):
         same = (other[ID].to_numpy() == df[ID].to_numpy()).all() and (other[TIME].to_numpy() == df[TIME].to_numpy()).all()
         if not same:
             raise RuntimeError("features or baselines are not row-aligned with the data")
-    columns = [c for c in feats.columns if c not in (ID, TIME)]
-    feats = feats.astype({c: "float32" for c in columns})
     return y, feats, base
 
 
