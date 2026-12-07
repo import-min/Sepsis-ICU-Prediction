@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from typing import List, Sequence
 
+import numpy as np
 import pandas as pd
 
 DEFAULT_ID_COLUMN = "patient_id"
@@ -101,6 +102,7 @@ def build_features(
     id_col: str = DEFAULT_ID_COLUMN,
     time_col: str = DEFAULT_TIME_COLUMN,
     require_hourly: bool = True,
+    dtype: str = "float64",
 ) -> pd.DataFrame:
     """Build features for every patient-hour from the hours up to and including it.
 
@@ -116,9 +118,18 @@ def build_features(
       {col}_hours_since  hours since the value was last measured
 
     Labels are not included; join them back on (id_col, time_col).
+
+    dtype: "float64" (default) or "float32". Every feature column, including the 0/1 missingness
+    flag, is stored in this one type. The features are written straight into a single preallocated
+    array, so memory use is about the size of the finished table. With several hundred columns
+    and hundreds of thousands of rows, use "float32": it halves the table and is what the models
+    are fit on in the pipeline.
     """
     value_columns = list(value_columns)
     windows = [int(w) for w in windows]
+    dtype = np.dtype(dtype)
+    if dtype not in (np.dtype("float32"), np.dtype("float64")):
+        raise ValueError("dtype must be 'float32' or 'float64'")
     if not value_columns:
         raise ValueError("value_columns is empty")
     if any(w < 1 for w in windows):
@@ -132,26 +143,38 @@ def build_features(
     ff = forward_fill(df, value_columns, id_col, time_col)
     grouped = ff.groupby(ids, sort=False)
 
-    feats = {}
+    n_columns = len(value_columns) * (1 + 4 * len(windows) + (2 if missingness_indicators else 0))
+    matrix = np.empty((len(df), n_columns), dtype=dtype, order="F")
+    names: List[str] = []
+
+    def put(name: str, values) -> None:
+        matrix[:, len(names)] = np.asarray(values, dtype=dtype)
+        names.append(name)
+
     for col in value_columns:
-        feats[f"{col}_ffill"] = ff[col]
+        put(f"{col}_ffill", ff[col])
 
     for w in windows:
         for how in ("mean", "min", "max"):
             rolled = getattr(grouped.rolling(window=w, min_periods=1), how)()
             rolled = rolled.reset_index(level=0, drop=True).reindex(df.index)
             for col in value_columns:
-                feats[f"{col}_{how}{w}h"] = rolled[col]
+                put(f"{col}_{how}{w}h", rolled[col])
+            del rolled
         past = grouped.shift(w)
         for col in value_columns:
-            feats[f"{col}_delta{w}h"] = ff[col] - past[col]
+            put(f"{col}_delta{w}h", ff[col] - past[col])
+        del past
 
     if missingness_indicators:
         for col in value_columns:
-            feats[f"{col}_observed"] = df[col].notna().astype(int)
-            feats[f"{col}_hours_since"] = hours_since_measured(df, col, id_col, time_col)
+            put(f"{col}_observed", df[col].notna())
+            put(f"{col}_hours_since", hours_since_measured(df, col, id_col, time_col))
 
-    return pd.concat([df[[id_col, time_col]], pd.DataFrame(feats, index=df.index)], axis=1)
+    out = pd.DataFrame(matrix, columns=names, index=df.index, copy=False)
+    out.insert(0, time_col, df[time_col])
+    out.insert(0, id_col, df[id_col])
+    return out
 
 
 def fit_medians(
