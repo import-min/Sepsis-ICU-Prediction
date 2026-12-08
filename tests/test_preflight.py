@@ -1,241 +1,278 @@
-"""Check the data and the machine before a real run.
+"""Unit tests for the preflight checks, the memory estimate, and the float32 feature table.
 
-    python -m sepsis_icu.preflight --config configs/default.yaml
+The memory tests tie the estimate to what build_features really allocates, so the numbers
+preflight prints cannot drift away from the code.
 
-Reads a small sample of the .psv files (the first 50 per hospital by default) and tells you, in plain
-words, what will break before you spend hours finding out:
-
-  * the folders exist and hold .psv files
-  * every file has the same columns, and the columns the code needs
-  * rows are consecutive hours (the window features stop otherwise)
-  * labels are 0 or 1; how many labels turn back off; how many start at the first row
-  * hospital A and hospital B have the same columns
-  * whether the feature tables will fit in this machine's memory
-  * the label shift has been verified, and the holdout has not been evaluated yet
-
-Each line is ok, warn or fail. The exit code is 1 if anything fails, so it can gate a script.
-
-The memory numbers are estimates. Building features peaked near 0.45 GB at 97,500 rows and 1.24 GB at
-390,000 rows with 510 float32 feature columns; the formula below is a slightly cautious fit to those
-two measurements. "Fitting" counts the copies the pipeline holds while models train: the feature
-table plus the array handed to the model. Nothing here has been measured on the full data.
+Run from the repo root:  pytest -q
 """
 
-from __future__ import annotations
-
-import argparse
-import os
-from dataclasses import dataclass
+import sys
+import tracemalloc
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+
+# Lets `pytest` find src/ without installing the package.
+# Remove once the repo has a pyproject.toml and you run `pip install -e .`
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import numpy as np
 import pandas as pd
+import pytest
 import yaml
 
-from sepsis_icu.baselines import REQUIRED_COLUMNS
-from sepsis_icu.data import STATIC_COLUMNS, value_columns
+import sepsis_icu.preflight as preflight
+from sepsis_icu.features import build_features
+from sepsis_icu.preflight import FAIL, OK, WARN, estimate_feature_memory, format_report, main, run_checks
 
-OK, WARN, FAIL = "ok", "warn", "fail"
-GB = 1e9
-FINAL_MARKER = "final_run.json"
+NAN = np.nan
 
 
-@dataclass(frozen=True)
-class Check:
-    name: str
-    status: str   # ok, warn or fail
-    message: str
+# ---------- fake Challenge-style folders ----------
+
+def patient(n=15, septic=False, seed=0):
+    rng = np.random.default_rng(seed)
+    label = np.zeros(n, dtype=int)
+    if septic:
+        label[n // 2:] = 1
+    data = {name: np.where(rng.random(n) < 0.4, NAN, rng.normal(50, 5, n))
+            for name in ("HR", "O2Sat", "Temp", "SBP", "MAP", "DBP", "Resp", "WBC", "PaCO2", "Lactate")}
+    return pd.DataFrame({**data, "Age": 60.0, "Gender": 1, "Unit1": 1, "Unit2": 0, "HospAdmTime": -1.5,
+                         "ICULOS": np.arange(1, n + 1), "SepsisLabel": label})
+
+
+def write_hospital(folder, n_patients=12, seed=0, edit=None):
+    folder.mkdir(parents=True, exist_ok=True)
+    for i in range(n_patients):
+        df = patient(n=10 + i, septic=(i % 3 == 0), seed=seed + i)
+        if edit:
+            df = edit(i, df)
+        df.to_csv(folder / f"p{i + 1:06d}.psv", sep="|", index=False, na_rep="NaN")
+
+
+def make_config(tmp_path, a_edit=None, b_edit=None, onset_verified=False, make_a=True, make_b=True):
+    if make_a:
+        write_hospital(tmp_path / "A", 12, seed=1, edit=a_edit)
+    if make_b:
+        write_hospital(tmp_path / "B", 8, seed=50, edit=b_edit)
+    cfg = {
+        "labels": {"onset_verified": onset_verified},
+        "data": {"development_dir": str(tmp_path / "A"), "external_test_dir": str(tmp_path / "B"),
+                 "time_column": "ICULOS", "label_column": "SepsisLabel"},
+        "features": {"rolling_windows_hours": [3, 6, 12]},
+        "paths": {"results_dir": str(tmp_path / "results")},
+    }
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    return str(path)
+
+
+def by_name(checks):
+    return {c.name: c for c in checks}
+
+
+# ---------- a healthy setup ----------
+
+def test_healthy_data_has_no_failures(tmp_path, monkeypatch):
+    monkeypatch.setattr(preflight, "total_memory_bytes", lambda: 64 * preflight.GB)
+    checks = run_checks(make_config(tmp_path, onset_verified=True))
+    assert not [c for c in checks if c.status == FAIL]
+    assert not [c for c in checks if c.status == WARN]
+    c = by_name(checks)
+    assert "12 patient files" in c["hospital A: files"].message
+    assert c["A and B: columns"].status == OK
+    assert c["label shift"].status == OK and c["holdout"].status == OK
+
+
+def test_the_unverified_label_shift_is_a_warning(tmp_path):
+    c = by_name(run_checks(make_config(tmp_path, onset_verified=False)))
+    assert c["label shift"].status == WARN and "onset_verified" in c["label shift"].message
+
+
+def test_an_existing_final_marker_is_a_warning(tmp_path):
+    config = make_config(tmp_path)
+    (tmp_path / "results").mkdir()
+    (tmp_path / "results" / "final_run.json").write_text("{}")
+    assert by_name(run_checks(config))["holdout"].status == WARN
+
+
+# ---------- things that would crash the run ----------
+
+def test_missing_folders_fail_clearly(tmp_path):
+    c = by_name(run_checks(make_config(tmp_path, make_a=False)))
+    assert c["hospital A: folder"].status == FAIL and "not found" in c["hospital A: folder"].message
+    assert c["hospital B: files"].status == OK
+
+
+def test_a_folder_without_psv_files_fails(tmp_path):
+    config = make_config(tmp_path)
+    for f in (tmp_path / "B").glob("*.psv"):
+        f.unlink()
+    assert "no .psv files" in by_name(run_checks(config))["hospital B: folder"].message
+
+
+def test_a_missing_required_column_fails_and_names_it(tmp_path):
+    config = make_config(tmp_path, a_edit=lambda i, df: df.drop(columns=["WBC"]), b_edit=lambda i, df: df.drop(columns=["WBC"]))
+    c = by_name(run_checks(config))
+    assert c["hospital A: required columns"].status == FAIL and "WBC" in c["hospital A: required columns"].message
+
+
+def test_a_missing_patient_column_only_warns(tmp_path):
+    config = make_config(tmp_path, a_edit=lambda i, df: df.drop(columns=["Gender"]), b_edit=lambda i, df: df.drop(columns=["Gender"]))
+    assert by_name(run_checks(config))["hospital A: patient columns"].status == WARN
+
+
+def test_files_with_different_columns_fail(tmp_path):
+    config = make_config(tmp_path, a_edit=lambda i, df: df.drop(columns=["Lactate"]) if i == 4 else df)
+    c = by_name(run_checks(config))["hospital A: columns"]
+    assert c.status == FAIL and "p000005.psv" in c.message
+
+
+def test_hospital_a_and_b_with_different_columns_fail(tmp_path):
+    config = make_config(tmp_path, b_edit=lambda i, df: df.drop(columns=["Lactate"]))
+    assert by_name(run_checks(config))["A and B: columns"].status == FAIL
+
+
+def test_rows_that_skip_an_hour_fail(tmp_path):
+    def skip_an_hour(i, df):
+        if i == 2:
+            df = df.drop(index=3).reset_index(drop=True)   # remove one hour from the middle
+        return df
+    c = by_name(run_checks(make_config(tmp_path, a_edit=skip_an_hour)))["hospital A: hourly rows"]
+    assert c.status == FAIL and "p000003.psv" in c.message
+
+
+def test_labels_other_than_zero_or_one_fail(tmp_path):
+    def bad_label(i, df):
+        if i == 1:
+            df.loc[0, "SepsisLabel"] = 2
+        return df
+    c = by_name(run_checks(make_config(tmp_path, a_edit=bad_label)))["hospital A: labels"]
+    assert c.status == FAIL and "p000002.psv" in c.message
+
+
+def test_labels_that_turn_off_or_start_on_are_warnings_with_counts(tmp_path):
+    def odd_labels(i, df):
+        if i == 0:
+            df["SepsisLabel"] = 1                     # on from the first row
+        if i == 3:
+            df["SepsisLabel"] = 0
+            df.loc[4:6, "SepsisLabel"] = 1            # on, then off again
+        return df
+    c = by_name(run_checks(make_config(tmp_path, a_edit=odd_labels)))["hospital A: labels"]
+    assert c.status == WARN and "1 have a label that turns back off" in c.message and "1 start with the label already on" in c.message
+
+
+def test_the_limit_option_counts_only_the_first_files(tmp_path):
+    c = by_name(run_checks(make_config(tmp_path), limit=5))
+    assert "5 patient files" in c["hospital A: files"].message
 
 
 # ---------- memory ----------
 
-def estimate_feature_memory(
-    n_rows: int,
-    n_variables: int,
-    n_windows: int,
-    dtype: str = "float32",
-    missingness_indicators: bool = True,
-) -> Dict[str, float]:
-    """Rough memory needs for one hospital's feature table, in bytes.
-
-    columns: feature columns per row. Each variable gives its latest value, four statistics per
-    window (mean, min, max, change), and two missingness columns.
-    table_bytes: the finished table.
-    build_peak_bytes: the peak while building it (a cautious fit to measurements).
-    fitting_bytes: the table plus the copy handed to the model.
-    """
-    n_columns = n_variables * (1 + 4 * n_windows + (2 if missingness_indicators else 0))
-    table = n_rows * n_columns * np.dtype(dtype).itemsize
-    return {
-        "columns": n_columns,
-        "table_bytes": float(table),
-        "build_peak_bytes": 1.5 * table + 0.2 * GB,
-        "fitting_bytes": 2.0 * table,
-    }
+def test_the_memory_check_compares_with_this_machine(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    for ram, expected in ((10_000, FAIL), (None, WARN), (64 * preflight.GB, OK)):
+        monkeypatch.setattr(preflight, "total_memory_bytes", lambda ram=ram: ram)
+        assert by_name(run_checks(config))["memory"].status == expected
 
 
-def total_memory_bytes() -> Optional[int]:
-    """Physical memory of this machine, or None where it cannot be found (for example Windows)."""
-    try:
-        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
-    except (AttributeError, ValueError, OSError):
-        return None
+def test_the_memory_check_warns_when_it_will_be_tight(tmp_path, monkeypatch):
+    config = make_config(tmp_path)
+    real = by_name(run_checks(config))["memory"].message
+    assert "feature columns" in real and "GB" in real
+    # The small fake data needs only its fixed 0.2 GB cushion, so a 0.25 GB machine is "tight" but not failing.
+    monkeypatch.setattr(preflight, "total_memory_bytes", lambda: int(0.25 * preflight.GB))
+    assert by_name(run_checks(config))["memory"].status == WARN
 
 
-# ---------- checks ----------
-
-def _names(files: Sequence[Path], limit: int = 3) -> str:
-    shown = ", ".join(f.name for f in files[:limit])
-    return shown + (f" and {len(files) - limit} more" if len(files) > limit else "")
-
-
-def _check_hospital(label: str, folder: Optional[str], sample_files: int, limit: Optional[int], time_col: str, label_col: str):
-    """Checks for one hospital. Returns (checks, info) where info is None if the folder is unusable."""
-    checks: List[Check] = []
-    if not folder or not Path(folder).is_dir():
-        return [Check(f"{label}: folder", FAIL, f"folder not found: {folder}")], None
-    files = sorted(Path(folder).glob("*.psv"))
-    if limit is not None:
-        files = files[:limit]
-    if not files:
-        return [Check(f"{label}: folder", FAIL, f"no .psv files in {folder}")], None
-    checks.append(Check(f"{label}: files", OK, f"{len(files):,} patient files in {folder}"))
-
-    sample = files[:sample_files]
-    frames = [pd.read_csv(f, sep="|") for f in sample]
-    header = list(frames[0].columns)
-
-    mismatched = [f for f, fr in zip(sample, frames) if list(fr.columns) != header]
-    if mismatched:
-        checks.append(Check(f"{label}: columns", FAIL, f"{_names(mismatched)} have different columns from {sample[0].name}"))
-    else:
-        checks.append(Check(f"{label}: columns", OK, f"all {len(sample)} sampled files have the same {len(header)} columns"))
-
-    needed = [time_col, label_col, *REQUIRED_COLUMNS]
-    missing = [c for c in needed if c not in header]
-    if missing:
-        checks.append(Check(f"{label}: required columns", FAIL, f"missing {missing}; the code needs them"))
-    else:
-        checks.append(Check(f"{label}: required columns", OK, "time, label and the baseline score inputs are present"))
-    missing_static = [c for c in STATIC_COLUMNS if c not in header]
-    if missing_static:
-        checks.append(Check(f"{label}: patient columns", WARN, f"missing {missing_static}; subgroup tables will show 'unknown'"))
-    else:
-        checks.append(Check(f"{label}: patient columns", OK, "age, sex, unit and admission-time columns are present"))
-
-    if missing:
-        return checks, None   # the remaining checks need those columns
-
-    gaps = [f for f, fr in zip(sample, frames) if not (np.diff(fr[time_col].to_numpy(dtype=float)) == 1).all()]
-    if gaps:
-        checks.append(Check(f"{label}: hourly rows", FAIL, f"{_names(gaps)} are not consecutive hours; window features stop on this"))
-    else:
-        checks.append(Check(f"{label}: hourly rows", OK, "sampled patients have consecutive hourly rows"))
-
-    bad_labels = [f for f, fr in zip(sample, frames) if not fr[label_col].isin([0, 1]).all()]
-    if bad_labels:
-        checks.append(Check(f"{label}: labels", FAIL, f"{_names(bad_labels)} have labels other than 0 or 1"))
-    else:
-        septic = [fr[label_col].to_numpy() for fr in frames if (fr[label_col] == 1).any()]
-        turns_off = sum(1 for y in septic if (np.diff(y) < 0).any())
-        left_censored = sum(1 for y in septic if y[0] == 1)
-        note = f"{len(septic)} of {len(sample)} sampled patients become septic"
-        if turns_off or left_censored:
-            checks.append(Check(
-                f"{label}: labels", WARN,
-                f"{note}; {turns_off} have a label that turns back off, {left_censored} start with the label already on",
-            ))
-        else:
-            checks.append(Check(f"{label}: labels", OK, f"{note}; none turn back off or start already on"))
-
-    info = {
-        "n_files": len(files),
-        "mean_rows": float(np.mean([len(fr) for fr in frames])),
-        "n_variables": len(value_columns(frames[0], time_col=time_col, label_col=label_col)),
-        "header": header,
-    }
-    return checks, info
+def test_estimate_numbers_for_the_real_sized_case():
+    est = estimate_feature_memory(97_500, 34, 3)
+    assert est["columns"] == 510
+    assert est["table_bytes"] == 97_500 * 510 * 4
+    assert est["fitting_bytes"] == 2 * est["table_bytes"]
+    assert est["build_peak_bytes"] >= 1.24e9 * 97_500 / 390_000          # at least the measured 97,500-row peak
+    assert estimate_feature_memory(390_000, 34, 3)["build_peak_bytes"] >= 1.24e9    # and the measured 390,000-row peak
+    assert estimate_feature_memory(97_500, 34, 3, dtype="float64")["table_bytes"] == 2 * est["table_bytes"]
+    assert estimate_feature_memory(97_500, 34, 3, missingness_indicators=False)["columns"] == 34 * 13
 
 
-def run_checks(config_path: str, sample_files: int = 50, limit: Optional[int] = None) -> List[Check]:
-    """Run every preflight check for the config. Returns the checks in the order they ran."""
-    cfg = yaml.safe_load(Path(config_path).read_text())
-    data = cfg.get("data", {})
-    time_col = data.get("time_column", "ICULOS")
-    label_col = data.get("label_column", "SepsisLabel")
-    windows = cfg.get("features", {}).get("rolling_windows_hours", [3, 6, 12])
-    out_dir = Path(cfg.get("paths", {}).get("results_dir", "results"))
+# ---------- the estimate against the real feature table ----------
 
-    checks: List[Check] = []
-    infos = {}
-    for label, key in (("hospital A", "development_dir"), ("hospital B", "external_test_dir")):
-        found, info = _check_hospital(label, data.get(key), sample_files, limit, time_col, label_col)
-        checks.extend(found)
-        infos[label] = info
-
-    a, b = infos["hospital A"], infos["hospital B"]
-    if a and b:
-        if a["header"] == b["header"]:
-            checks.append(Check("A and B: columns", OK, "hospital A and hospital B have identical columns"))
-        else:
-            checks.append(Check("A and B: columns", FAIL, "hospital A and hospital B have different columns"))
-
-    if a:
-        est_a = estimate_feature_memory(int(a["n_files"] * a["mean_rows"]), a["n_variables"], len(windows))
-        est_b = estimate_feature_memory(int(b["n_files"] * b["mean_rows"]), b["n_variables"], len(windows)) if b else None
-        development = est_a["fitting_bytes"]
-        final = development + (est_b["fitting_bytes"] if est_b else 0.0)
-        peak = est_a["build_peak_bytes"]
-        summary = (
-            f"hospital A: about {int(a['n_files'] * a['mean_rows']):,} rows and {est_a['columns']} feature columns, "
-            f"a {est_a['table_bytes'] / GB:.1f} GB table (building peaks near {peak / GB:.1f} GB); "
-            f"development mode needs about {development / GB:.1f} GB, final mode about {final / GB:.1f} GB"
-        )
-        ram = total_memory_bytes()
-        if ram is None:
-            checks.append(Check("memory", WARN, summary + "; this machine's memory could not be read"))
-        elif max(final, peak) > ram:
-            checks.append(Check("memory", FAIL, f"{summary}, but this machine has {ram / GB:.1f} GB"))
-        elif max(final, peak) > 0.7 * ram:
-            checks.append(Check("memory", WARN, f"{summary}; this machine has {ram / GB:.1f} GB, so it will be tight"))
-        else:
-            checks.append(Check("memory", OK, f"{summary}; this machine has {ram / GB:.1f} GB"))
-
-    if not bool(cfg.get("labels", {}).get("onset_verified", False)):
-        checks.append(Check(
-            "label shift", WARN,
-            "labels.onset_verified is false: check the 6-hour label shift against the Challenge documentation "
-            "before trusting any lead-time result",
-        ))
-    else:
-        checks.append(Check("label shift", OK, "labels.onset_verified is true"))
-
-    if (out_dir / FINAL_MARKER).exists():
-        checks.append(Check("holdout", WARN, f"{out_dir / FINAL_MARKER} exists: the holdout and hospital B were already evaluated"))
-    else:
-        checks.append(Check("holdout", OK, "the holdout and hospital B have not been evaluated yet"))
-    return checks
+def feature_data(n_patients=200, length=30, seed=0):
+    rng = np.random.default_rng(seed)
+    n = n_patients * length
+    df = pd.DataFrame({"patient_id": np.repeat([f"p{i:04d}" for i in range(n_patients)], length),
+                       "ICULOS": np.tile(np.arange(1, length + 1), n_patients)})
+    names = [f"v{j}" for j in range(8)]
+    for name in names:
+        df[name] = np.where(rng.random(n) < 0.5, NAN, rng.normal(0, 1, n))
+    return df, names
 
 
-def format_report(checks: Sequence[Check]) -> str:
-    tags = {OK: "[ ok ]", WARN: "[warn]", FAIL: "[FAIL]"}
-    lines = [f"{tags[c.status]} {c.name}: {c.message}" for c in checks]
-    counts = {s: sum(c.status == s for c in checks) for s in (OK, WARN, FAIL)}
-    lines.append(f"\n{counts[OK]} ok, {counts[WARN]} warnings, {counts[FAIL]} failures")
-    return "\n".join(lines)
+def test_the_real_feature_table_is_exactly_the_estimated_size():
+    df, names = feature_data()
+    windows = [3, 6]
+    est = estimate_feature_memory(len(df), len(names), len(windows))
+    out = build_features(df, names, windows=windows, dtype="float32")
+    features = out.drop(columns=["patient_id", "ICULOS"])
+    assert features.shape == (len(df), est["columns"])
+    assert (features.dtypes == np.float32).all()
+    assert features.memory_usage(index=False, deep=True).sum() == est["table_bytes"]
 
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Check the data and the machine before a real run.")
-    parser.add_argument("--config", default="configs/default.yaml")
-    parser.add_argument("--sample", type=int, default=50, help="files to read per hospital (default 50)")
-    parser.add_argument("--limit", type=int, default=None, help="pretend each hospital has only its first N files")
-    args = parser.parse_args(argv)
-    checks = run_checks(args.config, args.sample, args.limit)
-    print(format_report(checks))
-    return 1 if any(c.status == FAIL for c in checks) else 0
+def test_float32_features_match_float64_and_keep_the_column_order():
+    df, names = feature_data()
+    wide = build_features(df, names, windows=[3, 6])
+    narrow = build_features(df, names, windows=[3, 6], dtype="float32")
+    assert list(wide.columns) == list(narrow.columns)
+    assert wide["patient_id"].equals(narrow["patient_id"]) and wide["ICULOS"].equals(narrow["ICULOS"])
+    features = [c for c in wide.columns if c not in ("patient_id", "ICULOS")]
+    assert (wide[features].dtypes == np.float64).all()                     # the default is unchanged
+    np.testing.assert_allclose(narrow[features].to_numpy(dtype=float), wide[features].to_numpy(), rtol=1e-5, atol=1e-5)
+    assert (narrow[features].isna().to_numpy() == wide[features].isna().to_numpy()).all()
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+def test_the_missingness_flags_are_still_zero_or_one():
+    df, names = feature_data()
+    out = build_features(df, names, windows=[3], dtype="float32")
+    flags = out[[f"{n}_observed" for n in names]].to_numpy()
+    assert set(np.unique(flags)) <= {0.0, 1.0}
+
+
+def test_an_unsupported_dtype_is_rejected():
+    df, names = feature_data(n_patients=5)
+    for bad in ("int32", "float16", "object"):
+        with pytest.raises(ValueError, match="float32"):
+            build_features(df, names, windows=[3], dtype=bad)
+
+
+def test_building_features_never_needs_much_more_than_the_finished_table():
+    df, names = feature_data(n_patients=600, length=30)        # 18,000 rows
+    windows = [3, 6, 12]
+    table = estimate_feature_memory(len(df), len(names), len(windows))["table_bytes"]
+    tracemalloc.start()
+    out = build_features(df, names, windows=windows, dtype="float32")
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert out.shape[0] == len(df)
+    # Before the fix this was about 8 times the table; it should stay within a few times at most.
+    assert peak < 3.5 * table, f"peak {peak / table:.1f}x the table"
+
+
+# ---------- the report and the command line ----------
+
+def test_the_report_lists_every_check_and_the_totals(tmp_path):
+    checks = run_checks(make_config(tmp_path))
+    report = format_report(checks)
+    assert "[warn] label shift" in report and "[ ok ] hospital A: files" in report
+    assert report.strip().endswith("failures")
+    assert f"{sum(c.status == WARN for c in checks)} warnings" in report
+
+
+def test_the_command_line_exit_code_reflects_failures(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(preflight, "total_memory_bytes", lambda: 64 * preflight.GB)
+    assert main(["--config", make_config(tmp_path)]) == 0
+    assert "0 failures" in capsys.readouterr().out
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    assert main(["--config", make_config(broken, make_a=False)]) == 1
+    assert "[FAIL] hospital A: folder" in capsys.readouterr().out
