@@ -83,15 +83,18 @@ SHIFT_METRICS = (
 
 # ---------- helpers ----------
 
-def _plt():
+def _require_mpl():
     try:
-        import matplotlib
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
     except ImportError as err:  # pragma: no cover
         raise ImportError("drawing figures needs matplotlib: pip install matplotlib") from err
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    return Figure, FigureCanvasAgg
 
-    return plt
+
+def _make_fig(*args, **kwargs):
+    Figure, _ = _require_mpl()
+    return Figure(*args, **kwargs)
 
 
 def _read(path: Path) -> Optional[pd.DataFrame]:
@@ -133,10 +136,10 @@ def _error_sizes(estimate, lower, upper) -> np.ndarray:
 
 
 def _save(fig, path: Path, dpi: int) -> Path:
-    plt = _plt()
+    _, FigureCanvasAgg = _require_mpl()
+    FigureCanvasAgg(fig)
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=dpi, bbox_inches="tight")
-    plt.close(fig)
     return path
 
 
@@ -146,7 +149,8 @@ def plot_reliability(folder: Path, out: Path, dataset: str, dpi: int = 150) -> O
     table = _read(folder / "reliability.csv")
     if table is None:
         return None
-    plt = _plt()
+    fig = _make_fig(figsize=...)
+    axes = fig.subplots(...) # or ax = fig.add_subplot(111)
     fig, ax = plt.subplots(figsize=(5.5, 5.5))
     top = 0.0
     for model in _ordered(table["model"].unique()):
@@ -170,7 +174,8 @@ def plot_metrics(folder: Path, out: Path, dataset: str, dpi: int = 150) -> Optio
     table = _read(folder / "metrics.csv")
     if table is None:
         return None
-    plt = _plt()
+    fig = _make_fig(figsize=...)
+    axes = fig.subplots(...) # or ax = fig.add_subplot(111)
     models = _ordered(table["model"].unique())
     prevalence = table.loc[table["metric"] == "prevalence", "estimate"]
     fig, axes = plt.subplots(1, len(KEY_METRICS), figsize=(3.4 * len(KEY_METRICS), 0.45 * len(models) + 1.8), sharey=True)
@@ -200,7 +205,8 @@ def plot_lead_time_bins(folder: Path, out: Path, dataset: str, dpi: int = 150) -
     table = _read(folder / "lead_time_bins.csv")
     if table is None:
         return None
-    plt = _plt()
+    fig = _make_fig(figsize=...)
+    axes = fig.subplots(...) # or ax = fig.add_subplot(111)
     models = _ordered(table["model"].unique())
     width = 0.8 / len(models)
     x = np.arange(len(BIN_ORDER))
@@ -222,7 +228,8 @@ def plot_trajectories(folder: Path, out: Path, dataset: str, dpi: int = 150, mod
     if table is None:
         return None
     chosen = _choose_model(table["model"].unique(), model)
-    plt = _plt()
+    fig = _make_fig(figsize=...)
+    axes = fig.subplots(...) # or ax = fig.add_subplot(111)
     fig, ax = plt.subplots(figsize=(7, 4.5))
     for group, color, label in (("sepsis", "#c0392b", "Septic patients"), ("control", "#2c7fb8", "Matched controls")):
         g = table[(table["model"] == chosen) & (table["group"] == group)].sort_values("offset")
@@ -241,7 +248,8 @@ def plot_subgroups(folder: Path, out: Path, dataset: str, dpi: int = 150) -> Opt
     table = _read(folder / "subgroups.csv")
     if table is None:
         return None
-    plt = _plt()
+    fig = _make_fig(figsize=...)
+    axes = fig.subplots(...) # or ax = fig.add_subplot(111)
     labels, positions, flags = [], [], []
     y, previous = 0.0, None
     for row in table.itertuples(index=False):
@@ -274,7 +282,8 @@ def plot_calibration(folder: Path, out: Path, dataset: str, dpi: int = 150) -> O
     table = _read(folder / "calibration_hour.csv")
     if table is None:
         return None
-    plt = _plt()
+    fig = _make_fig(figsize=...)
+    axes = fig.subplots(...) # or ax = fig.add_subplot(111)
     variants = [v for v in CALIBRATION_VARIANTS if v in set(table["variant"])]
     models = _ordered(table["model"].unique())
     fig, axes = plt.subplots(1, 2, figsize=(10, 4.2))
@@ -300,7 +309,8 @@ def plot_shift(results: Path, out: Path, dpi: int = 150, model: Optional[str] = 
         return None
     chosen = _choose_model(table["model"].unique(), model)
     d = table[table["model"] == chosen].set_index("metric")
-    plt = _plt()
+    fig = _make_fig(figsize=...)
+    axes = fig.subplots(...) # or ax = fig.add_subplot(111)
     fig, axes = plt.subplots(2, 4, figsize=(9.5, 6.2), constrained_layout=True)
     for ax, (metric, title) in zip(axes.ravel(), SHIFT_METRICS):
         values = [d.loc[metric, "hospital_a"], d.loc[metric, "hospital_b"]] if metric in d.index else [np.nan, np.nan]
