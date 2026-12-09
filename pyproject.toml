@@ -26,6 +26,7 @@ dev = ["pytest>=7.0", "matplotlib>=3.7"]
 [project.scripts]
 # Prints the data summary and onset checks: sepsis-icu-data --config configs/default.yaml
 sepsis-icu-data = "sepsis_icu.data:main"
+sepsis-icu-preflight = "sepsis_icu.preflight:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
