@@ -53,7 +53,9 @@ Not done here: hyperparameter search (models use fixed defaults from sepsis_icu.
 tuning, do it with the patient-level folds only.
 
 Memory: rolling-window features create several hundred columns. They are built once per hospital and
-stored as float32. Use --limit for a quick trial on the first N files per hospital.
+stored as float32. Right after the data is loaded, the run compares the estimated memory need with this
+machine's memory and warns if it will be tight (see sepsis_icu.preflight). Use --limit for a quick trial
+on the first N files per hospital.
 """
 
 from __future__ import annotations
@@ -110,6 +112,7 @@ from sepsis_icu.models import (
     make_gradient_boosting,
     make_logistic_regression,
 )
+from sepsis_icu.preflight import GB, estimate_feature_memory, total_memory_bytes
 from sepsis_icu.recalibration import (
     InterceptShift,
     IsotonicCalibrator,
@@ -458,6 +461,19 @@ def run(
     dev_df, ext_df, _ = load_from_config(config_path, limit)  # also proves A and B share no patients
     vcols = value_columns(dev_df)
     summaries = [{"hospital": "A", **summarize(dev_df, s.label_shift_hours)}]
+
+    # Say so now, not after hours of work, if the feature tables may not fit in memory.
+    est_a = estimate_feature_memory(len(dev_df), len(vcols), len(s.windows))
+    est_b = estimate_feature_memory(len(ext_df), len(vcols), len(s.windows))
+    need = est_a["fitting_bytes"] + (est_b["fitting_bytes"] if final else 0.0)
+    ram = total_memory_bytes()
+    if ram is not None and max(need, est_a["build_peak_bytes"]) > 0.7 * ram:
+        warnings.append(
+            f"memory may be tight: this run needs roughly {need / GB:.1f} GB (building the hospital A features "
+            f"peaks near {est_a['build_peak_bytes'] / GB:.1f} GB) and this machine has {ram / GB:.1f} GB. "
+            f"Try --limit for a smaller trial, or run sepsis_icu.preflight for the details."
+        )
+        log("WARNING: " + warnings[-1])
 
     log("building targets, features and baseline scores for hospital A")
     y_a, feats_a, base_a = _prepare(dev_df, vcols, s)
