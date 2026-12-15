@@ -1,0 +1,35 @@
+# ---- Data: never commit the Challenge files (download them yourself) ----
+data/
+
+# ---- Secrets: tokens and keys must never be committed ----
+.env
+.env.*
+*.token
+*.pem
+*.key
+secrets*
+
+# ---- Generated results: reproduce them with the pipeline ----
+# Everything in results/ is ignored EXCEPT:
+#   manual_error_review.csv  your hand-written review notes
+#   final_run.json           proof of when the holdout and hospital B were evaluated
+results/*
+!results/manual_error_review.csv
+!results/final_run.json
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# ---- Editors and OS ----
+.idea/
+.vscode/
+.DS_Store
+*.log
