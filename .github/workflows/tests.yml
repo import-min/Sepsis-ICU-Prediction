@@ -1,12 +1,13 @@
 name: tests
 
-# Runs the whole test suite on every push and pull request.
-# The commands below are the same ones used to check a clean install locally on
+# Runs the whole test suite on every push and pull request, and on demand from the Actions tab
+# ("Run workflow"). The commands below are the same ones used to check a clean install locally on
 # Python 3.10 and 3.12.
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
