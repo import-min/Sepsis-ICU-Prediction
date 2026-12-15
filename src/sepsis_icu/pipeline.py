@@ -63,6 +63,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -224,6 +225,28 @@ def model_specs(s: Settings) -> Dict[str, tuple]:
 
 
 # ---------- small helpers ----------
+
+def git_state(path: Optional[str] = None) -> Dict[str, object]:
+    """The git commit of the code that is running, and whether tracked files have uncommitted changes.
+
+    Both are None if this is not a git checkout (for example an installed copy) or git is not available.
+    Untracked files are not counted. Written to run_info.json so every result can be traced to its code.
+    """
+    folder = str(path or Path(__file__).resolve().parent)
+
+    def git(*args):
+        try:
+            done = subprocess.run(["git", *args], cwd=folder, capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    commit = git("rev-parse", "HEAD")
+    if commit is None:
+        return {"git_commit": None, "git_dirty": None}
+    status = git("status", "--porcelain", "--untracked-files=no")
+    return {"git_commit": commit, "git_dirty": None if status is None else bool(status)}
+
 
 def _write(table: pd.DataFrame, path: Path, files: List[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -649,6 +672,7 @@ def run(
         "started_utc": started.isoformat(),
         "finished_utc": finished.isoformat(),
         "python": platform.python_version(),
+        "code_version": git_state(),
         "packages": {name: sys.modules[name].__version__ for name in ("numpy", "pandas", "sklearn") if name in sys.modules},
         "n_patients_hospital_a": int(dev_df[ID].nunique()),
         "n_patients_holdout": int(len(split.holdout_ids())),
