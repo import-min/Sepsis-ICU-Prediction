@@ -5,8 +5,8 @@
 
 For every combination in the grid, a fresh model is cross-validated on the DEVELOPMENT patients with
 sepsis_icu.models.cross_validated_predictions, so:
-  * the holdout and hospital B are never used (holdout rows are never predicted, and never trained on)
-  * every score comes from out-of-fold predictions, made by models that never saw that patient
+- the holdout and hospital B are never used (holdout rows are never predicted, and never trained on)
+- every score comes from out-of-fold predictions, made by models that never saw that patient
 
 Read the result with care. The winning combination was picked because it scored best on these same
 folds, so its out-of-fold score is a little optimistic. The honest estimate of how well the tuned model
@@ -66,12 +66,17 @@ def tune(
         raise ValueError(f"score must be one of {sorted(SCORES)}")
     metric, higher_is_better = SCORES[score]
     y = np.asarray(y)
+    if len(y) != len(patient_ids):
+        raise ValueError("y and patient_ids must have the same length")
 
     rows = []
     for params in grid_combinations(grid):
         oof = cross_validated_predictions(X, y, patient_ids, split, lambda p=params: make_model(**p))
         development = ~np.isnan(oof)
-        value = float(metric(y[development], oof[development]))
+        if not np.any(development):
+            value = float("nan")
+        else:
+            value = float(metric(y[development], oof[development]))
         rows.append({**{f"{PARAM_PREFIX}{k}": v for k, v in params.items()}, "score": value})
 
     table = pd.DataFrame(rows)
