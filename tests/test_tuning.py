@@ -3,13 +3,6 @@
 Run from the repo root:  pytest -q
 """
 
-import sys
-from pathlib import Path
-
-# Lets `pytest` find src/ without installing the package.
-# Remove once the repo has a pyproject.toml and you run `pip install -e .`
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-
 import numpy as np
 import pandas as pd
 import pytest
@@ -76,7 +69,7 @@ def test_the_best_setting_is_ranked_first_for_a_higher_is_better_score():
     table = tune(X, y, pids, split, Noisy, {"noise": [10.0, 0.0, 3.0]}, score="auprc")
     assert list(table.columns) == ["rank", "param_noise", "score"]
     assert table["rank"].tolist() == [1, 2, 3]
-    assert table["param_noise"].tolist() == [0.0, 3.0, 10.0]          # less noise, better AUPRC
+    assert table["param_noise"].tolist() == [0.0, 3.0, 10.0]
     assert table["score"].is_monotonic_decreasing
     assert best_params(table) == {"noise": 0.0}
 
@@ -136,16 +129,15 @@ class Spy:
         return np.column_stack([1 - p, p])
 
 
-def test_no_model_in_the_search_is_trained_on_the_holdout_and_every_score_uses_development_rows_only():
+def test_no_model_in_the_search_is_trained_on_the_holdout_and_every_score_uses_development_rows_only(monkeypatch):
     X, y, pids, split = data()
     holdout_codes = {int(p[1:]) for p in split.holdout_ids()}
-    Spy.fits = []
+    monkeypatch.setattr(Spy, "fits", [])
     grid = {"noise": [0.0, 1.0, 2.0]}
     table = tune(X, y, pids, split, Spy, grid)
-    assert len(Spy.fits) == 3 * split.n_splits                        # one model per combination and fold
+    assert len(Spy.fits) == 3 * split.n_splits
     assert all(not fit & holdout_codes for fit in Spy.fits)
 
-    # The score is exactly what the development rows alone give.
     from sepsis_icu.metrics import auprc
     from sepsis_icu.models import cross_validated_predictions
     oof = cross_validated_predictions(X, y, pids, split, lambda: Spy(0.0))
