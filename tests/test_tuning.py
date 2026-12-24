@@ -152,3 +152,22 @@ def test_real_gradient_boosting_can_be_tuned():
     table = tune(X[:, 1:], y, pids, split, make_gradient_boosting, {"max_iter": [3, 30], "learning_rate": [0.1]})
     assert len(table) == 2 and table["score"].notna().all()
     assert best_params(table)["learning_rate"] == 0.1
+
+def test_ties_keep_the_earlier_grid_combination():
+    X, y, pids, split = data()
+    table = tune(X, y, pids, split, lambda noise: Spy(noise), {"noise": [1.0, 2.0]})
+    assert table.iloc[0]["param_noise"] == 1.0
+    assert table["rank"].tolist() == [1, 2]
+
+def test_all_nan_oof_ranks_undefined_score_last(monkeypatch):
+    import sepsis_icu.tuning as tuning_mod
+
+    X, y, pids, split = data()
+    monkeypatch.setattr(
+        tuning_mod,
+        "cross_validated_predictions",
+        lambda X, y, pids, split, make_fn: np.full(len(y), np.nan),
+    )
+    table = tune(X, y, pids, split, Noisy, {"noise": [1.0, 2.0]})
+    assert table["score"].isna().all()
+    assert table["rank"].tolist() == [1, 2]
