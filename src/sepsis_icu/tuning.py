@@ -33,17 +33,18 @@ PARAM_PREFIX = "param_"
 # name -> (function, True if a higher value is better)
 SCORES = {"auprc": (auprc, True), "auroc": (auroc, True), "brier": (brier, False)}
 
-
 def grid_combinations(grid: Mapping[str, Sequence]) -> List[Dict]:
     """Every combination of the values in the grid, in a fixed order (parameter names sorted)."""
     if not grid:
         raise ValueError("the grid is empty")
     names = sorted(grid)
+    materialized = {}
     for name in names:
-        if len(grid[name]) == 0:
+        values = list(grid[name])
+        if len(values) == 0:
             raise ValueError(f"no values given for '{name}'")
-    return [dict(zip(names, values)) for values in itertools.product(*(grid[n] for n in names))]
-
+        materialized[name] = values
+    return [dict(zip(names, values)) for values in itertools.product(*(materialized[n] for n in names))]
 
 def tune(
     X,
